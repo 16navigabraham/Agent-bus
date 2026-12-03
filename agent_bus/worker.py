@@ -28,6 +28,25 @@ MARKER = ("\n\n[Automated task from the bus. End your final message with exactly
           "TASK COMPLETE, or TASK INCOMPLETE: <what is left>.]")
 
 
+# A task may start with one line `CWD: /absolute/or/~/path`: the agent then runs in that folder (so the session
+# belongs to the project it is working on) and the line is not passed to it.
+CWD_HEADER = re.compile(r"\A\s*CWD:[ \t]*(\S[^\n]*?)[ \t]*(?:\n|\Z)")
+
+
+def split_cwd(body):
+    """(folder or None, body without the CWD line)."""
+    found = CWD_HEADER.match(body)
+    if not found:
+        return None, body
+    return os.path.expanduser(found.group(1)), body[found.end():].lstrip()
+
+
+def task_title(msg_id, body):
+    """A readable session name for one task, e.g. 'bus:#92 TASK for opencode-worker: build recurring top-ups'."""
+    first = next((ln.strip() for ln in body.splitlines() if ln.strip()), "task")
+    return f"bus:#{msg_id} {' '.join(first.split())[:60]}"
+
+
 def _status(returncode, answer):
     if returncode != 0:
         return f"failed (exit {returncode})"
@@ -72,16 +91,31 @@ def _run(cmd, cwd, timeout, env):
         return None, out or "", err or "", True
 
 
-def run_task(conn, name, msg, cmd, cwd, timeout, keep_session=False):
+def run_task(conn, name, msg, cmd, cwd, timeout, keep_session=False, session_per_task=False):
     """Run one task message through `cmd`, then reply to its sender. Never raises on a task failure.
 
     keep_session: each sender gets ONE continuing OpenCode session (found again by its title), so it
     never has to repeat background. A task starting with "/new" begins a fresh session instead.
+    session_per_task: every task is its own OpenCode session, named after the task, so it can be found
+    and opened in the sessions list afterwards. With BOTH flags, a sender that is LINKED to an existing
+    session (note `session:<worker>:<sender>`) keeps working exactly as keep_session does, and every
+    other sender gets one session per task.
     """
-    body, extra = msg["body"], []
-    if keep_session:
-        title = f"bus:{name}:{msg['sender']}"
-        link_key = f"session:{name}:{msg['sender']}"  # note holding an OpenCode session id, set to adopt an existing session
+    folder, body = split_cwd(msg["body"])
+    extra = []
+    if folder:
+        if not os.path.isabs(folder) or not os.path.isdir(folder):
+            bus.send(conn, name, msg["sender"], f"failed: the CWD folder does not exist: {folder}", reply_to=msg["id"])
+            return
+        cwd = folder
+    title = f"bus:{name}:{msg['sender']}"
+    link_key = f"session:{name}:{msg['sender']}"  # note holding an OpenCode session id, set to adopt an existing session
+    linked = keep_session and bus.note_get(conn, link_key) is not None
+    if session_per_task and not linked:
+        if body.startswith("/new"):  # every task is new already; just don't pass the word on
+            body = body[4:].lstrip()
+        extra = ["--title", task_title(msg["id"], body)]
+    elif keep_session:
         fresh = body.startswith("/new")
         if fresh:
             body = body[4:].lstrip()
@@ -117,6 +151,9 @@ def worker(argv=None):
                    help="folder to run in for tasks from SENDER, e.g. claude-web=/home/me/code/web (repeatable)")
     p.add_argument("--keep-session", action="store_true",
                    help="one continuing OpenCode session per sender (needs an opencode-style CLI)")
+    p.add_argument("--session-per-task", action="store_true",
+                   help="every task is its own OpenCode session titled 'bus:#<id> <what it says>'; "
+                        "with --keep-session too, senders linked to an existing session keep it")
     p.add_argument("--timeout", type=int, default=3600,
                    help="seconds before a task is stopped (its whole process group is killed)")
     p.add_argument("--interval", type=float, default=3, help="seconds between checks")
@@ -136,7 +173,7 @@ def worker(argv=None):
                 continue
             # shortcut: the task is marked read before it runs, so a crash mid-task loses it; fine for v1.
             run_task(conn, args.name, msg, cmd, cwd_for.get(msg["sender"], args.cwd), args.timeout,
-                     args.keep_session)
+                     args.keep_session, args.session_per_task)
         if args.once:
             return
         time.sleep(args.interval)

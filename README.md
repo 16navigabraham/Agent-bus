@@ -122,6 +122,7 @@ with an open agent, that agent's `inbox` call could grab them first.
 | `--cwd PATH` | Folder the agent runs in |
 | `--cwd-for SENDER=PATH` | Run tasks from SENDER in its own folder (repeatable) |
 | `--keep-session` | One continuing OpenCode session per sender (see below) |
+| `--session-per-task` | Every task is its own session, titled `bus:#<id> <first line>`, easy to find in the sessions list. With `--keep-session` too, senders linked to an existing session (note `session:<worker>:<sender>`) keep it as before |
 | `--timeout N` | Seconds before a task is stopped (default 3600) |
 | `--once` | Handle what is waiting, then exit |
 
@@ -138,6 +139,16 @@ continues across tasks (found again by the title `bus:<worker>:<sender>`), so a 
 repeat background it already gave. Start a task with `/new` to begin a fresh session. To adopt an
 existing session, set the note `session:<worker>:<sender>` to its id. This flag relies on
 OpenCode's `-s` and `--title` options. Without it, every task is a fresh session.
+
+**One session per task.** With `--session-per-task` every task is a separate OpenCode session titled
+`bus:#<task id> <first line of the task>`, so you can find it in the sessions list and open it to see
+exactly what the agent did. Nothing carries over between tasks, so each task has to be self-contained.
+Use it together with `--keep-session` to keep a sender linked to an existing session: a sender with a
+`session:<worker>:<sender>` note continues that session as before, everyone else gets one session per task.
+
+**Running in a project's folder.** Start a task with one line `CWD: /path/to/project` (an absolute path,
+`~` allowed). The agent runs in that folder and the line is not passed on; a missing folder is refused
+without running anything. It goes before `/new` if you use both. It overrides `--cwd-for`.
 
 The headless agent runs under the bus name `<worker>-agent`, so it can't read the inbox of an
 open tab.

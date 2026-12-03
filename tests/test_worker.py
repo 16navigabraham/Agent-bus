@@ -105,6 +105,62 @@ class WorkerTests(unittest.TestCase):
         lookup.assert_not_called()
         self.assertIn("args: the task text", body)
 
+    def test_session_per_task_titles_each_task_after_itself(self):
+        with mock.patch.object(worker, "find_session") as lookup:
+            body = self._reply_to_fake_agent(self.SHOW_ARGS, "--session-per-task", body="build the thing\nmore detail")
+        lookup.assert_not_called()  # a new session every time, never a lookup
+        self.assertIn("args: --title bus:#1 build the thing build the thing", body)
+
+    def test_with_both_flags_a_linked_sender_keeps_its_session_and_others_get_one_per_task(self):
+        both = ("--keep-session", "--session-per-task")
+        bus.note_set(self.conn, "session:w:claude-main", "ses_linked", "me")
+        with mock.patch.object(worker, "find_session") as lookup:
+            linked = self._reply_to_fake_agent(self.SHOW_ARGS, *both)
+        lookup.assert_not_called()  # the link note decides, no title lookup
+        self.assertIn("args: -s ses_linked the task text", linked)
+
+        bus.note_delete(self.conn, "session:w:claude-main")
+        with mock.patch.object(worker, "find_session", return_value="ses_by_title") as lookup:
+            unlinked = self._reply_to_fake_agent(self.SHOW_ARGS, *both)
+        lookup.assert_not_called()  # an unlinked sender is per-task, not pulled into a title-matched session
+        self.assertIn("args: --title bus:#", unlinked)
+        self.assertNotIn("ses_by_title", unlinked)
+
+    def test_per_task_mode_drops_a_leading_slash_new(self):
+        body = self._reply_to_fake_agent(self.SHOW_ARGS, "--session-per-task", body="/new start fresh")
+        self.assertNotIn("/new", body.split("start fresh")[0].replace("--title", ""))
+        self.assertIn("start fresh", body)
+
+    def test_cwd_header_runs_the_task_in_that_folder_and_is_not_passed_on(self):
+        project = Path(self.tmp.name) / "proj"
+        project.mkdir()
+        body = self._reply_to_fake_agent('pwd; echo "args: $@"; echo TASK COMPLETE', body=f"CWD: {project}\nthe task text")
+        self.assertIn(str(project.resolve()), body)
+        self.assertIn("args: the task text", body)
+        self.assertNotIn("CWD:", body)
+
+    def test_cwd_header_beats_cwd_for_and_works_before_slash_new(self):
+        project = Path(self.tmp.name) / "proj"
+        other = Path(self.tmp.name) / "other"
+        project.mkdir()
+        other.mkdir()
+        with mock.patch.object(worker, "find_session", return_value="ses_abc"):
+            body = self._reply_to_fake_agent('pwd; echo "args: $@"; echo TASK COMPLETE', "--keep-session",
+                                             "--cwd-for", f"claude-main={other}", body=f"CWD: {project}\n/new start over")
+        self.assertIn(str(project.resolve()), body)
+        self.assertNotIn(str(other.resolve()), body)
+        self.assertNotIn("ses_abc", body)
+
+    def test_cwd_header_with_a_missing_or_relative_folder_is_refused_without_running_the_agent(self):
+        for bad in (str(Path(self.tmp.name) / "nope"), "relative/dir"):
+            bus.send(self.conn, "claude-main", "w", f"CWD: {bad}\nthe task text", kind="task")
+        worker.worker(["w", "--once", "--cmd", "sh -c 'echo SHOULD NOT RUN; echo TASK COMPLETE' x"])
+        replies = [m["body"] for m in bus.inbox(self.conn, "claude-main")]
+        self.assertEqual(len(replies), 2)
+        for reply in replies:
+            self.assertTrue(reply.startswith("failed: the CWD folder does not exist"))
+            self.assertNotIn("SHOULD NOT RUN", reply)
+
     def test_headless_agent_gets_its_own_bus_name(self):
         body = self._reply_to_fake_agent('echo "me=$AGENT_BUS_NAME"; echo TASK COMPLETE')
         self.assertIn("me=w-agent", body)
